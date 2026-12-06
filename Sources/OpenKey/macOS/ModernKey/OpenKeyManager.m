@@ -7,6 +7,15 @@
 //
 
 #import "OpenKeyManager.h"
+#import <Carbon/Carbon.h>
+#import <IOKit/IOKitLib.h>
+#import <ApplicationServices/ApplicationServices.h>
+#include <libproc.h>
+#include <signal.h>
+#include <errno.h>
+
+@implementation OpenKeySecureInputInfo
+@end
 
 extern void OpenKeyInit(void);
 
@@ -29,14 +38,59 @@ static BOOL _isInited = NO;
 static CFMachPortRef      eventTap;
 static CGEventMask        eventMask;
 static CFRunLoopSourceRef runLoopSource;
+static NSTimer           *tapWatchdogTimer;
 
 +(BOOL)isInited {
     return _isInited;
 }
 
++(BOOL)isEventTapEnabled {
+    return _isInited && eventTap != NULL && CFMachPortIsValid(eventTap) && CGEventTapIsEnabled(eventTap);
+}
+
++(void)reenableEventTap {
+    if (eventTap != NULL && CFMachPortIsValid(eventTap)) {
+        CGEventTapEnable(eventTap, true);
+    } else if (_isInited) {
+        dispatch_async(dispatch_get_main_queue(), ^{
+            [self stopEventTap];
+            [self initEventTap];
+        });
+    }
+}
+
++(void)ensureEventTapActive {
+    if (!_isInited) {
+        return;
+    }
+    if (eventTap == NULL || !CFMachPortIsValid(eventTap)) {
+        [self stopEventTap];
+        [self initEventTap];
+        return;
+    }
+    if (!CGEventTapIsEnabled(eventTap)) {
+        CGEventTapEnable(eventTap, true);
+    }
+}
+
++(void)startTapWatchdog {
+    if (tapWatchdogTimer != nil) {
+        [tapWatchdogTimer invalidate];
+        tapWatchdogTimer = nil;
+    }
+    tapWatchdogTimer = [NSTimer scheduledTimerWithTimeInterval:5.0
+                                                       repeats:YES
+                                                         block:^(NSTimer * _Nonnull timer) {
+        [OpenKeyManager ensureEventTapActive];
+    }];
+    tapWatchdogTimer.tolerance = 1.0;
+}
+
 +(BOOL)initEventTap {
-    if (_isInited)
+    if (_isInited) {
+        [self ensureEventTapActive];
         return true;
+    }
     
     //init modernKey
     OpenKeyInit();
@@ -50,12 +104,26 @@ static CFRunLoopSourceRef runLoopSource;
                  (1 << kCGEventLeftMouseDragged) |
                  (1 << kCGEventRightMouseDragged));
     
-    eventTap = CGEventTapCreate(kCGSessionEventTap,
+    // Register at kCGAnnotatedSessionEventTap so replacement events posted via
+    // CGEventTapPostEvent enter the stream AFTER kCGSessionEventTap listeners
+    // (such as Chrome Remote Desktop's LocalKeyboardInputMonitorMac), preventing
+    // remote desktop hosts from misclassifying Vietnamese accented output as
+    // local physical keyboard activity.
+    eventTap = CGEventTapCreate(kCGAnnotatedSessionEventTap,
                                 kCGHeadInsertEventTap,
-                                0,
+                                kCGEventTapOptionDefault,
                                 eventMask,
                                 OpenKeyCallback,
                                 NULL);
+    if (!eventTap) {
+        // Fallback to tail of session tap if annotated tap creation is denied.
+        eventTap = CGEventTapCreate(kCGSessionEventTap,
+                                    kCGTailAppendEventTap,
+                                    kCGEventTapOptionDefault,
+                                    eventMask,
+                                    OpenKeyCallback,
+                                    NULL);
+    }
     
     if (!eventTap) {
         
@@ -74,18 +142,30 @@ static CFRunLoopSourceRef runLoopSource;
     // Enable the event tap.
     CGEventTapEnable(eventTap, true);
     
+    // Periodically verify the tap stays enabled after OOM/sleep/system stalls.
+    [self startTapWatchdog];
+    
     return YES;
 }
 
 +(BOOL)stopEventTap {
+    if (tapWatchdogTimer != nil) {
+        [tapWatchdogTimer invalidate];
+        tapWatchdogTimer = nil;
+    }
     if (_isInited) { //release all object
-        CFRunLoopRemoveSource(CFRunLoopGetCurrent(), runLoopSource, kCFRunLoopCommonModes);
-        CFRelease(runLoopSource);
-        runLoopSource = nil;
+        if (runLoopSource != NULL) {
+            CFRunLoopRemoveSource(CFRunLoopGetCurrent(), runLoopSource, kCFRunLoopCommonModes);
+            CFRelease(runLoopSource);
+            runLoopSource = NULL;
+        }
         
-        CFMachPortInvalidate(eventTap);
-        CFRelease(eventTap);
-        eventTap = nil;
+        if (eventTap != NULL) {
+            CGEventTapEnable(eventTap, false);
+            CFMachPortInvalidate(eventTap);
+            CFRelease(eventTap);
+            eventTap = NULL;
+        }
         
         _isInited = false;
     }
@@ -246,5 +326,297 @@ static CFRunLoopSourceRef runLoopSource;
 +(NSString*)getUpdateBundlePath {
     NSString *currentpath = [[NSBundle mainBundle] bundlePath];
     return [NSString stringWithFormat:@"%@/Contents/Library/LoginItems/OpenKeyUpdate.app", currentpath];
+}
+
+#pragma mark - Secure Input Detection
+
+static dispatch_queue_t _secureInputQueue = nil;
+static CFAbsoluteTime _secureInputStartTime = 0;
+static pid_t _initialCulpritPid = 0;
+static pid_t _initialFrontmostPid = 0;
+static BOOL _secureInputScanInFlight = NO;
+
+static BOOL ok_isProcessAlive(pid_t pid) {
+    if (pid <= 0) return NO;
+    return (kill(pid, 0) == 0 || errno == EPERM);
+}
+
+static NSString *ok_executablePathForPid(pid_t pid) {
+    if (pid <= 0) return nil;
+    char pathBuf[PROC_PIDPATHINFO_MAXSIZE];
+    int ret = proc_pidpath(pid, pathBuf, sizeof(pathBuf));
+    if (ret > 0) {
+        return [NSString stringWithUTF8String:pathBuf];
+    }
+    return nil;
+}
+
+static BOOL ok_isLoginWindowPid(pid_t pid) {
+    if (pid <= 0) return NO;
+    NSRunningApplication *app = [NSRunningApplication runningApplicationWithProcessIdentifier:pid];
+    if (app != nil && [app.bundleIdentifier isEqualToString:@"com.apple.loginwindow"]) {
+        return YES;
+    }
+    NSString *path = ok_executablePathForPid(pid);
+    if (path != nil && [path hasSuffix:@"/loginwindow"]) {
+        return YES;
+    }
+    return NO;
+}
+
+static pid_t ok_queryIOKitSecureInputPID(void) {
+    io_registry_entry_t root = IORegistryGetRootEntry(kIOMainPortDefault);
+    if (root == IO_OBJECT_NULL) {
+        return 0;
+    }
+    CFTypeRef consoleUsersRef = IORegistryEntryCreateCFProperty(root, CFSTR("IOConsoleUsers"), kCFAllocatorDefault, 0);
+    IOObjectRelease(root);
+    if (consoleUsersRef == NULL) {
+        return 0;
+    }
+
+    pid_t result = 0;
+    if (CFGetTypeID(consoleUsersRef) == CFArrayGetTypeID()) {
+        NSArray *users = (__bridge NSArray *)consoleUsersRef;
+        uid_t myUid = getuid();
+        for (id item in users) {
+            if (![item isKindOfClass:[NSDictionary class]]) continue;
+            NSDictionary *dict = (NSDictionary *)item;
+            NSNumber *securePid = dict[@"kCGSSessionSecureInputPID"];
+            if (![securePid isKindOfClass:[NSNumber class]] || [securePid intValue] <= 0) continue;
+            NSNumber *uidNum = dict[@"kCGSSessionUserIDKey"];
+            NSNumber *onConsole = dict[@"kCGSSessionOnConsoleKey"];
+            if ((uidNum != nil && (uid_t)[uidNum unsignedIntValue] == myUid) ||
+                (onConsole != nil && [onConsole boolValue])) {
+                result = (pid_t)[securePid intValue];
+                break;
+            }
+            if (result == 0) {
+                result = (pid_t)[securePid intValue];
+            }
+        }
+    }
+    CFRelease(consoleUsersRef);
+    return result;
+}
+
+static NSString *ok_queryFocusedWindowTitleForPid(pid_t pid) {
+    if (pid <= 0) return nil;
+    AXUIElementRef appEl = AXUIElementCreateApplication(pid);
+    if (appEl == NULL) return nil;
+    AXUIElementSetMessagingTimeout(appEl, 0.15f);
+
+    NSString *title = nil;
+    CFTypeRef windowRef = NULL;
+    if (AXUIElementCopyAttributeValue(appEl, kAXFocusedWindowAttribute, &windowRef) == kAXErrorSuccess && windowRef != NULL) {
+        CFTypeRef titleRef = NULL;
+        if (AXUIElementCopyAttributeValue((AXUIElementRef)windowRef, kAXTitleAttribute, &titleRef) == kAXErrorSuccess && titleRef != NULL) {
+            if (CFGetTypeID(titleRef) == CFStringGetTypeID()) {
+                NSString *candidate = (__bridge NSString *)titleRef;
+                if (candidate.length > 0) {
+                    title = [candidate copy];
+                }
+            }
+            CFRelease(titleRef);
+        }
+        CFRelease(windowRef);
+    }
+
+    if (title == nil) {
+        CFTypeRef windowsRef = NULL;
+        if (AXUIElementCopyAttributeValue(appEl, kAXWindowsAttribute, &windowsRef) == kAXErrorSuccess && windowsRef != NULL) {
+            if (CFGetTypeID(windowsRef) == CFArrayGetTypeID()) {
+                NSArray *windows = (__bridge NSArray *)windowsRef;
+                for (id win in windows) {
+                    CFTypeRef titleRef = NULL;
+                    if (AXUIElementCopyAttributeValue((__bridge AXUIElementRef)win, kAXTitleAttribute, &titleRef) == kAXErrorSuccess && titleRef != NULL) {
+                        if (CFGetTypeID(titleRef) == CFStringGetTypeID()) {
+                            NSString *candidate = (__bridge NSString *)titleRef;
+                            if (candidate.length > 0) {
+                                title = [candidate copy];
+                                CFRelease(titleRef);
+                                break;
+                            }
+                        }
+                        CFRelease(titleRef);
+                    }
+                }
+            }
+            CFRelease(windowsRef);
+        }
+    }
+
+    CFRelease(appEl);
+    return title;
+}
+
+static BOOL ok_hasFocusedSecureTextField(pid_t pid) {
+    if (pid <= 0) return NO;
+    AXUIElementRef appEl = AXUIElementCreateApplication(pid);
+    if (appEl == NULL) return NO;
+    AXUIElementSetMessagingTimeout(appEl, 0.10f);
+
+    BOOL isSecure = NO;
+    CFTypeRef focusedEl = NULL;
+    if (AXUIElementCopyAttributeValue(appEl, kAXFocusedUIElementAttribute, &focusedEl) == kAXErrorSuccess && focusedEl != NULL) {
+        CFTypeRef subroleRef = NULL;
+        if (AXUIElementCopyAttributeValue((AXUIElementRef)focusedEl, kAXSubroleAttribute, &subroleRef) == kAXErrorSuccess && subroleRef != NULL) {
+            if (CFGetTypeID(subroleRef) == CFStringGetTypeID()) {
+                NSString *subrole = (__bridge NSString *)subroleRef;
+                if ([subrole isEqualToString:(NSString *)kAXSecureTextFieldSubrole]) {
+                    isSecure = YES;
+                }
+            }
+            CFRelease(subroleRef);
+        }
+        CFRelease(focusedEl);
+    }
+
+    CFRelease(appEl);
+    return isSecure;
+}
+
+static pid_t ok_findPidWithFocusedSecureTextField(NSString **outWindowTitle) {
+    pid_t myPid = [[NSProcessInfo processInfo] processIdentifier];
+    NSArray<NSRunningApplication *> *apps = [[NSWorkspace sharedWorkspace] runningApplications];
+    for (NSRunningApplication *app in apps) {
+        if (app.activationPolicy != NSApplicationActivationPolicyRegular) continue;
+        pid_t pid = app.processIdentifier;
+        if (pid <= 0 || pid == myPid) continue;
+        if (ok_hasFocusedSecureTextField(pid)) {
+            if (outWindowTitle != NULL) {
+                *outWindowTitle = ok_queryFocusedWindowTitleForPid(pid);
+            }
+            return pid;
+        }
+    }
+    return 0;
+}
+
++(BOOL)isSecureInputEnabled {
+    return IsSecureEventInputEnabled() ? YES : NO;
+}
+
++(void)resetSecureInputTracking {
+    _secureInputStartTime = 0;
+    _initialCulpritPid = 0;
+    _initialFrontmostPid = 0;
+}
+
++(void)inspectSecureInputWithCompletion:(void (^)(OpenKeySecureInputInfo *info))completion {
+    if (completion == nil) return;
+
+    BOOL enabled = IsSecureEventInputEnabled() ? YES : NO;
+    if (!enabled) {
+        [self resetSecureInputTracking];
+        OpenKeySecureInputInfo *info = [[OpenKeySecureInputInfo alloc] init];
+        info.enabled = NO;
+        if ([NSThread isMainThread]) {
+            completion(info);
+        } else {
+            dispatch_async(dispatch_get_main_queue(), ^{
+                completion(info);
+            });
+        }
+        return;
+    }
+
+    CFAbsoluteTime now = CFAbsoluteTimeGetCurrent();
+    if (_secureInputStartTime == 0) {
+        _secureInputStartTime = now;
+        NSRunningApplication *frontApp = [[NSWorkspace sharedWorkspace] frontmostApplication];
+        pid_t myPid = [[NSProcessInfo processInfo] processIdentifier];
+        if (frontApp != nil && frontApp.processIdentifier > 0 && frontApp.processIdentifier != myPid) {
+            if (![frontApp.bundleIdentifier isEqualToString:@"com.apple.loginwindow"]) {
+                _initialFrontmostPid = frontApp.processIdentifier;
+            }
+        }
+    }
+    NSTimeInterval duration = now - _secureInputStartTime;
+
+    static dispatch_once_t onceToken;
+    dispatch_once(&onceToken, ^{
+        _secureInputQueue = dispatch_queue_create("com.tuyenmai.openkey.secureinput", DISPATCH_QUEUE_SERIAL);
+    });
+
+    if (_secureInputScanInFlight) {
+        return;
+    }
+    _secureInputScanInFlight = YES;
+
+    pid_t initialCulpritSnapshot = _initialCulpritPid;
+    pid_t initialFrontmostSnapshot = _initialFrontmostPid;
+
+    dispatch_async(_secureInputQueue, ^{
+        OpenKeySecureInputInfo *info = [[OpenKeySecureInputInfo alloc] init];
+        info.enabled = YES;
+        info.activeDuration = duration;
+
+        pid_t rawPid = ok_queryIOKitSecureInputPID();
+        info.rawSystemPid = rawPid;
+
+        BOOL rawIsLoginWindow = ok_isLoginWindowPid(rawPid);
+        pid_t resolvedPid = 0;
+        NSString *resolvedWindowTitle = nil;
+
+        if (rawPid > 0 && !rawIsLoginWindow && ok_isProcessAlive(rawPid)) {
+            resolvedPid = rawPid;
+            info.detectedByPasswordField = ok_hasFocusedSecureTextField(rawPid);
+            resolvedWindowTitle = ok_queryFocusedWindowTitleForPid(rawPid);
+            _initialCulpritPid = rawPid;
+        } else {
+            // macOS often reports loginwindow (or 0) even when another app (e.g. a Chrome
+            // window with a focused password field) is actually holding Secure Input.
+            // Scan running apps via Accessibility for an active AXSecureTextField first.
+            NSString *axTitle = nil;
+            pid_t axPid = ok_findPidWithFocusedSecureTextField(&axTitle);
+            if (axPid > 0) {
+                resolvedPid = axPid;
+                resolvedWindowTitle = axTitle;
+                info.detectedByPasswordField = YES;
+                _initialCulpritPid = axPid;
+            } else if (initialCulpritSnapshot > 0 && !ok_isLoginWindowPid(initialCulpritSnapshot) && ok_isProcessAlive(initialCulpritSnapshot)) {
+                resolvedPid = initialCulpritSnapshot;
+                resolvedWindowTitle = ok_queryFocusedWindowTitleForPid(initialCulpritSnapshot);
+                info.detectedByInitialTrigger = YES;
+            } else if (initialFrontmostSnapshot > 0 && !ok_isLoginWindowPid(initialFrontmostSnapshot) && ok_isProcessAlive(initialFrontmostSnapshot) && rawPid == 0) {
+                resolvedPid = initialFrontmostSnapshot;
+                resolvedWindowTitle = ok_queryFocusedWindowTitleForPid(initialFrontmostSnapshot);
+                info.detectedByInitialTrigger = YES;
+            } else if (rawPid > 0) {
+                resolvedPid = rawPid;
+                info.isLoginWindow = rawIsLoginWindow;
+            }
+        }
+
+        info.pid = resolvedPid;
+        info.windowTitle = resolvedWindowTitle;
+        if (resolvedPid > 0) {
+            info.executablePath = ok_executablePathForPid(resolvedPid);
+            NSRunningApplication *app = [NSRunningApplication runningApplicationWithProcessIdentifier:resolvedPid];
+            if (app != nil && app.localizedName.length > 0) {
+                info.appName = app.localizedName;
+            } else if (info.executablePath.length > 0) {
+                info.appName = [info.executablePath lastPathComponent];
+            } else {
+                info.appName = [NSString stringWithFormat:@"PID %d", resolvedPid];
+            }
+        } else {
+            info.appName = @"Không xác định";
+        }
+
+        dispatch_async(dispatch_get_main_queue(), ^{
+            _secureInputScanInFlight = NO;
+            // Re-verify Secure Input wasn't released while scanning
+            if (!IsSecureEventInputEnabled()) {
+                [OpenKeyManager resetSecureInputTracking];
+                OpenKeySecureInputInfo *cleared = [[OpenKeySecureInputInfo alloc] init];
+                cleared.enabled = NO;
+                completion(cleared);
+            } else {
+                completion(info);
+            }
+        });
+    });
 }
 @end

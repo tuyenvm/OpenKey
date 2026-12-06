@@ -54,6 +54,8 @@ Bộ gõ tiếng Việt mới cho macOS, sử dụng kỹ thuật `Backspace`. L
 - **Cập nhật tự động:** (Bản 1.3 về sau) tính năng hỗ trợ cập nhật phiên bản OpenKey mới nhất mỗi khi mở OpenKey hoặc tự check trong phần mục Giới thiệu.
 - **Công cụ chuyển mã:** (Bản 1.4 về sau) hỗ trợ chuyển mã qua lại văn bản, thích hợp cho việc chuyển đổi văn bản cũ viết bằng VNI, TCVN3 qua Unicode,... Hỗ trợ cấu hình phím tắt chuyển mã nhanh, bảng cấu hình tùy chọn chuyển mã.
 - **Tự ghi nhớ bảng mã theo ứng dụng:** (Bản 2.0.1 về sau) Phù hợp cho các bạn dùng Photoshop, CAD,... với các bảng mã VNI, TCVN3. OpenKey tự ghi nhớ ứng dụng nào dùng bảng mã nào để lần sau sử dụng Photoshop, CAD,... OpenKey có thể tự chuyển sang bảng mã đó.
+- **Cảnh báo Secure Input trên macOS:** (Bản 2.0.6 về sau) Tự động phát hiện khi cơ chế Secure Input của macOS đang chặn bộ gõ (kết hợp `IOKit`, quét ô mật khẩu `AXSecureTextField` qua Accessibility và ghi nhớ ứng dụng kích hoạt ban đầu để bắt đúng thủ phạm kể cả khi macOS báo nhầm `loginwindow`). Hiển thị biểu tượng `⚠` trên thanh menu bar, banner cảnh báo không cướp focus và nút mở thẳng cửa sổ ứng dụng đang giữ ô mật khẩu.
+- **Tự phục hồi Event Tap & tương thích Chrome Remote Desktop:** (Bản 2.0.6 về sau) Tự động kích hoạt lại `CGEventTap` khi bị timeout/wake, giữ độ ưu tiên thấp độ trễ (`NSActivityLatencyCritical`), và tránh lỗi đóng băng/hiện thông báo ngắt kết nối khi gõ có dấu qua Chrome Remote Desktop.
 - ...
 
 
@@ -86,6 +88,9 @@ $ brew upgrade --cask openkey
 ## Note - Lưu ý:
 OpenKey cần cấp quyền, vào *System Preferences -> Security & Privacy -> Accessibility*, kích hoạt `OpenKey.app`. **Không tắt nó khi đang dùng OpenKey**.
 ![Guide](https://raw.githubusercontent.com/tuyenvm/tuyenvm.github.io/master/images/openkey-guide.png "Accessibility").
+
+**Khi thấy biểu tượng `⚠` cạnh OpenKey trên thanh menu bar (Secure Input):**  
+macOS tự động chặn mọi bộ gõ dùng `CGEventTap` khi có một cửa sổ đang focus vào ô nhập mật khẩu (ví dụ tab đăng nhập trên Chrome/trình duyệt), Terminal bật *Secure Keyboard Entry*, hoặc `loginwindow` bị kẹt sau khi mở khóa. Bấm vào banner cảnh báo hoặc chọn **→ Mở cửa sổ ...** trong menu OpenKey để nhảy tới ứng dụng đang chặn, click ra ngoài ô mật khẩu (hoặc đóng tab đó) là OpenKey sẽ gõ tiếng Việt lại ngay lập tức.
 
 ## Tác giả
 - Mai Vũ Tuyên.

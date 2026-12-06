@@ -23,6 +23,7 @@ extern void OnTableCodeChange(void);
 extern void OnInputMethodChanged(void);
 extern void RequestNewSession(void);
 extern void OnActiveAppChanged(void);
+extern void queryFrontMostApp(void);
 
 //see document in Engine.h
 int vLanguage = 1;
@@ -60,7 +61,7 @@ int vFixChromiumBrowser = 0; //new on version 2.0
 extern int convertToolHotKey;
 extern bool convertToolDontAlertWhenCompleted;
 
-@interface AppDelegate ()
+@interface AppDelegate () <NSMenuDelegate>
 
 @end
 
@@ -89,6 +90,20 @@ extern bool convertToolDontAlertWhenCompleted;
     NSMenuItem* mnuVietnameseLocaleCP1258;
     
     NSMenuItem* mnuQuickConvert;
+    id<NSObject> _latencyActivity;
+
+    // Secure Input monitoring & warning UI
+    NSMenuItem* mnuSecureInputHeader;
+    NSMenuItem* mnuSecureInputSource;
+    NSMenuItem* mnuSecureInputWindow;
+    NSMenuItem* mnuSecureInputFocusApp;
+    NSMenuItem* mnuSecureInputSeparator;
+    NSTimer* _secureInputTimer;
+    OpenKeySecureInputInfo* _secureInputInfo;
+    NSPanel* _secureInputToastPanel;
+    NSTimer* _secureInputToastHideTimer;
+    CFAbsoluteTime _lastToastShownTime;
+    BOOL _toastShownForCurrentEpisode;
 }
 
 -(void)askPermission {
@@ -160,6 +175,12 @@ extern bool convertToolDontAlertWhenCompleted;
 
     [self createStatusBarMenu];
     
+    // Prevent macOS App Nap / low-QoS throttling so the CGEventTap stays
+    // responsive under memory pressure and avoids WindowServer tap timeouts.
+    _latencyActivity = [[NSProcessInfo processInfo]
+        beginActivityWithOptions:(NSActivityUserInitiatedAllowingIdleSystemSleep | NSActivityLatencyCritical)
+                          reason:@"Low-latency Vietnamese keyboard input tap"];
+
     //init
     dispatch_async(dispatch_get_main_queue(), ^{
         if (![OpenKeyManager initEventTap]) {
@@ -187,6 +208,8 @@ extern bool convertToolDontAlertWhenCompleted;
     //correct run on startup
     NSInteger val = [[NSUserDefaults standardUserDefaults] integerForKey:@"RunOnStartup"];
     [appDelegate setRunOnStartup:val];
+
+    [self startSecureInputMonitor];
 }
 
 - (BOOL)applicationShouldHandleReopen:(NSApplication *)sender hasVisibleWindows:(BOOL)flag {
@@ -195,7 +218,12 @@ extern bool convertToolDontAlertWhenCompleted;
 }
 
 - (void)applicationWillTerminate:(NSNotification *)aNotification {
-    // Insert code here to tear down your application
+    [self stopSecureInputMonitor];
+    [OpenKeyManager stopEventTap];
+    if (_latencyActivity != nil) {
+        [[NSProcessInfo processInfo] endActivity:_latencyActivity];
+        _latencyActivity = nil;
+    }
 }
 
 -(void) createStatusBarMenu {
@@ -206,7 +234,30 @@ extern bool convertToolDontAlertWhenCompleted;
     
     theMenu = [[NSMenu alloc] initWithTitle:@""];
     [theMenu setAutoenablesItems:NO];
-    
+    [theMenu setDelegate:self];
+
+    mnuSecureInputHeader = [theMenu addItemWithTitle:@"⚠️ Bị chặn bởi Secure Input (xem chi tiết...)"
+                                              action:@selector(onShowSecureInputDetails)
+                                       keyEquivalent:@""];
+    mnuSecureInputHeader.hidden = YES;
+
+    mnuSecureInputSource = [theMenu addItemWithTitle:@"" action:nil keyEquivalent:@""];
+    mnuSecureInputSource.enabled = NO;
+    mnuSecureInputSource.hidden = YES;
+
+    mnuSecureInputWindow = [theMenu addItemWithTitle:@"" action:nil keyEquivalent:@""];
+    mnuSecureInputWindow.enabled = NO;
+    mnuSecureInputWindow.hidden = YES;
+
+    mnuSecureInputFocusApp = [theMenu addItemWithTitle:@""
+                                                action:@selector(onFocusSecureInputApp)
+                                         keyEquivalent:@""];
+    mnuSecureInputFocusApp.hidden = YES;
+
+    mnuSecureInputSeparator = [NSMenuItem separatorItem];
+    mnuSecureInputSeparator.hidden = YES;
+    [theMenu addItem:mnuSecureInputSeparator];
+
     menuInputMethod = [theMenu addItemWithTitle:@"Bật Tiếng Việt"
                                                      action:@selector(onInputMethodSelected)
                                               keyEquivalent:@""];
@@ -422,6 +473,7 @@ extern bool convertToolDontAlertWhenCompleted;
     NSInteger intRunOnStartup = [[NSUserDefaults standardUserDefaults] integerForKey:@"RunOnStartup"];
     [self setRunOnStartup:intRunOnStartup ? YES : NO];
 
+    [self updateSecureInputStatusBarBadge];
 }
 
 -(void)onImputMethodChanged:(BOOL)willNotify {
@@ -535,7 +587,12 @@ extern bool convertToolDontAlertWhenCompleted;
 
 #pragma mark Reset OpenKey after mac computer awake
 -(void)receiveWakeNote: (NSNotification*)note {
-    [OpenKeyManager initEventTap];
+    if ([OpenKeyManager isInited]) {
+        [OpenKeyManager ensureEventTapActive];
+    } else {
+        [OpenKeyManager initEventTap];
+    }
+    [self checkSecureInputNow];
 }
 
 -(void)receiveSleepNote: (NSNotification*)note {
@@ -544,11 +601,325 @@ extern bool convertToolDontAlertWhenCompleted;
 
 -(void)receiveActiveSpaceChanged: (NSNotification*)note {
     RequestNewSession();
+    [self checkSecureInputNow];
 }
 
 -(void)activeAppChanged: (NSNotification*)note {
-    if (vUseSmartSwitchKey && [OpenKeyManager isInited]) {
-        OnActiveAppChanged();
+    if ([OpenKeyManager isInited]) {
+        if (vUseSmartSwitchKey) {
+            OnActiveAppChanged();
+        } else {
+            queryFrontMostApp();
+        }
+    }
+    [self checkSecureInputNow];
+}
+
+#pragma mark - Secure Input Monitor & Warning UI
+
+-(void)startSecureInputMonitor {
+    [self stopSecureInputMonitor];
+    _secureInputTimer = [NSTimer scheduledTimerWithTimeInterval:1.5
+                                                        repeats:YES
+                                                          block:^(NSTimer * _Nonnull timer) {
+        [self checkSecureInputNow];
+    }];
+    _secureInputTimer.tolerance = 0.5;
+    [self checkSecureInputNow];
+}
+
+-(void)stopSecureInputMonitor {
+    if (_secureInputTimer != nil) {
+        [_secureInputTimer invalidate];
+        _secureInputTimer = nil;
+    }
+    [self hideSecureInputToast];
+}
+
+-(void)menuWillOpen:(NSMenu *)menu {
+    if (menu == theMenu) {
+        [self checkSecureInputNow];
+    }
+}
+
+-(void)checkSecureInputNow {
+    __weak AppDelegate *weakSelf = self;
+    [OpenKeyManager inspectSecureInputWithCompletion:^(OpenKeySecureInputInfo *info) {
+        AppDelegate *strongSelf = weakSelf;
+        if (strongSelf == nil) return;
+        [strongSelf handleSecureInputInfo:info];
+    }];
+}
+
+-(NSString *)truncatedString:(NSString *)str maxLength:(NSUInteger)maxLen {
+    if (str.length <= maxLen) return str;
+    return [[str substringToIndex:(maxLen - 1)] stringByAppendingString:@"…"];
+}
+
+-(void)handleSecureInputInfo:(OpenKeySecureInputInfo *)info {
+    BOOL wasEnabled = (_secureInputInfo != nil && _secureInputInfo.enabled);
+    _secureInputInfo = info;
+
+    if (!info.enabled) {
+        _toastShownForCurrentEpisode = NO;
+        if (wasEnabled) {
+            [self hideSecureInputToast];
+        }
+        [self updateSecureInputMenuItems];
+        [self updateSecureInputStatusBarBadge];
+        return;
+    }
+
+    [self updateSecureInputMenuItems];
+    [self updateSecureInputStatusBarBadge];
+
+    // Show a non-activating HUD warning only when Secure Input is actually blocking
+    // typing outside the culprit app, or stuck for a prolonged duration.
+    NSRunningApplication *frontApp = [[NSWorkspace sharedWorkspace] frontmostApplication];
+    pid_t frontPid = frontApp ? frontApp.processIdentifier : 0;
+    BOOL switchedAwayFromCulprit = (info.pid > 0 && !info.isLoginWindow && frontPid > 0 && frontPid != info.pid);
+    BOOL stuckLong = (info.activeDuration >= 8.0);
+    BOOL shouldWarn = switchedAwayFromCulprit || info.isLoginWindow || stuckLong;
+
+    CFAbsoluteTime now = CFAbsoluteTimeGetCurrent();
+    if (shouldWarn && (!_toastShownForCurrentEpisode || (switchedAwayFromCulprit && (now - _lastToastShownTime) >= 45.0))) {
+        _toastShownForCurrentEpisode = YES;
+        _lastToastShownTime = now;
+        [self showSecureInputToastWithInfo:info];
+    }
+}
+
+-(void)updateSecureInputStatusBarBadge {
+    if (statusItem == nil || statusItem.button == nil) return;
+    if (_secureInputInfo == nil || !_secureInputInfo.enabled) {
+        statusItem.button.attributedTitle = [[NSAttributedString alloc] initWithString:@""];
+        statusItem.button.toolTip = nil;
+        return;
+    }
+
+    NSColor *badgeColor = [NSColor systemOrangeColor];
+    NSRunningApplication *frontApp = [[NSWorkspace sharedWorkspace] frontmostApplication];
+    if (_secureInputInfo.isLoginWindow ||
+        (_secureInputInfo.pid > 0 && frontApp != nil && frontApp.processIdentifier != _secureInputInfo.pid)) {
+        badgeColor = [NSColor systemRedColor];
+    }
+
+    NSDictionary *attrs = @{
+        NSForegroundColorAttributeName: badgeColor,
+        NSFontAttributeName: [NSFont boldSystemFontOfSize:12.0]
+    };
+    statusItem.button.attributedTitle = [[NSAttributedString alloc] initWithString:@" ⚠" attributes:attrs];
+
+    NSMutableString *tip = [NSMutableString stringWithString:@"OpenKey đang bị chặn bởi Secure Input"];
+    if (_secureInputInfo.isLoginWindow) {
+        [tip appendFormat:@"\nmacOS báo: loginwindow (PID %d)\nKiểm tra cửa sổ Chrome/trình duyệt đang focus ô mật khẩu hoặc khóa/mở lại màn hình.", _secureInputInfo.pid];
+    } else if (_secureInputInfo.pid > 0) {
+        [tip appendFormat:@"\nỨng dụng: %@ (PID %d)", _secureInputInfo.appName, _secureInputInfo.pid];
+        if (_secureInputInfo.windowTitle.length > 0) {
+            [tip appendFormat:@"\nCửa sổ: %@", [self truncatedString:_secureInputInfo.windowTitle maxLength:60]];
+        }
+    }
+    statusItem.button.toolTip = tip;
+}
+
+-(void)updateSecureInputMenuItems {
+    BOOL active = (_secureInputInfo != nil && _secureInputInfo.enabled);
+    mnuSecureInputHeader.hidden = !active;
+    mnuSecureInputSource.hidden = !active;
+    mnuSecureInputSeparator.hidden = !active;
+
+    if (!active) {
+        mnuSecureInputWindow.hidden = YES;
+        mnuSecureInputFocusApp.hidden = YES;
+        return;
+    }
+
+    if (_secureInputInfo.isLoginWindow) {
+        mnuSecureInputSource.title = [NSString stringWithFormat:@"   macOS báo: loginwindow (PID %d) — kiểm tra ô mật khẩu trình duyệt!", _secureInputInfo.pid];
+        mnuSecureInputWindow.hidden = YES;
+        mnuSecureInputFocusApp.hidden = YES;
+    } else {
+        NSString *tag = @"";
+        if (_secureInputInfo.detectedByPasswordField) {
+            tag = @" [ô mật khẩu]";
+        } else if (_secureInputInfo.detectedByInitialTrigger) {
+            tag = @" [kích hoạt trước đó]";
+        }
+        mnuSecureInputSource.title = [NSString stringWithFormat:@"   Ứng dụng: %@ (PID %d)%@", _secureInputInfo.appName, _secureInputInfo.pid, tag];
+
+        if (_secureInputInfo.windowTitle.length > 0) {
+            mnuSecureInputWindow.title = [NSString stringWithFormat:@"   Cửa sổ: %@", [self truncatedString:_secureInputInfo.windowTitle maxLength:48]];
+            mnuSecureInputWindow.hidden = NO;
+        } else {
+            mnuSecureInputWindow.hidden = YES;
+        }
+
+        if (_secureInputInfo.pid > 0) {
+            mnuSecureInputFocusApp.title = [NSString stringWithFormat:@"   → Mở cửa sổ %@", _secureInputInfo.appName];
+            mnuSecureInputFocusApp.hidden = NO;
+        } else {
+            mnuSecureInputFocusApp.hidden = YES;
+        }
+    }
+}
+
+-(void)onFocusSecureInputApp {
+    if (_secureInputInfo == nil || !_secureInputInfo.enabled || _secureInputInfo.pid <= 0 || _secureInputInfo.isLoginWindow) {
+        return;
+    }
+    NSRunningApplication *app = [NSRunningApplication runningApplicationWithProcessIdentifier:_secureInputInfo.pid];
+    if (app != nil) {
+        [app activateWithOptions:(NSApplicationActivateAllWindows | NSApplicationActivateIgnoringOtherApps)];
+    }
+    [self hideSecureInputToast];
+}
+
+-(void)onShowSecureInputDetails {
+    [self hideSecureInputToast];
+    if (_secureInputInfo == nil || !_secureInputInfo.enabled) {
+        return;
+    }
+
+    NSAlert *alert = [[NSAlert alloc] init];
+    alert.alertStyle = NSAlertStyleWarning;
+    alert.messageText = @"OpenKey đang bị macOS Secure Input chặn";
+
+    NSMutableString *msg = [NSMutableString string];
+    if (_secureInputInfo.isLoginWindow) {
+        [msg appendFormat:@"macOS đang báo giữ Secure Input bởi: loginwindow (PID %d).\n\n", _secureInputInfo.pid];
+        [msg appendString:@"Lưu ý: macOS thường vẫn hiển thị loginwindow ngay cả khi thủ phạm thực sự là 1 cửa sổ Chrome/trình duyệt đang focus vào ô mật khẩu.\n\n"];
+        [msg appendString:@"Cách xử lý:\n"];
+        [msg appendString:@"1. Kiểm tra các cửa sổ Chrome / trình duyệt (kể cả cửa sổ ẩn) xem có ô nhập mật khẩu nào đang có con trỏ không → click ra ngoài hoặc đóng tab/cửa sổ đó.\n"];
+        [msg appendString:@"2. Nếu đang dùng Terminal / iTerm2 → tắt mục Secure Keyboard Entry trong menu.\n"];
+        [msg appendString:@"3. Nếu không có app nào trên → bấm Ctrl + Cmd + Q để khóa và mở khóa lại màn hình."];
+    } else {
+        [msg appendFormat:@"Ứng dụng đang giữ Secure Input: %@ (PID %d)\n", _secureInputInfo.appName, _secureInputInfo.pid];
+        if (_secureInputInfo.windowTitle.length > 0) {
+            [msg appendFormat:@"Cửa sổ: %@\n", _secureInputInfo.windowTitle];
+        }
+        if (_secureInputInfo.executablePath.length > 0) {
+            [msg appendFormat:@"Đường dẫn: %@\n", _secureInputInfo.executablePath];
+        }
+        if (_secureInputInfo.detectedByPasswordField) {
+            [msg appendString:@"Phát hiện: Có ô mật khẩu (AXSecureTextField) đang được focus trong ứng dụng này.\n"];
+        } else if (_secureInputInfo.rawSystemPid > 0 && _secureInputInfo.rawSystemPid != _secureInputInfo.pid) {
+            [msg appendFormat:@"Ghi chú: macOS hiện báo PID %d nhưng %@ là ứng dụng giữ Secure Input trước đó.\n", _secureInputInfo.rawSystemPid, _secureInputInfo.appName];
+        }
+        [msg appendString:@"\nCách xử lý: Mở cửa sổ ứng dụng đó, click ra ngoài ô mật khẩu hoặc đóng cửa sổ/tab đăng nhập đi. OpenKey sẽ tự gõ lại tiếng Việt ngay lập tức."];
+    }
+
+    alert.informativeText = msg;
+
+    BOOL canActivate = (_secureInputInfo.pid > 0 && !_secureInputInfo.isLoginWindow);
+    if (canActivate) {
+        [alert addButtonWithTitle:[NSString stringWithFormat:@"Mở %@", _secureInputInfo.appName]];
+    }
+    [alert addButtonWithTitle:@"Đóng"];
+
+    [alert.window makeKeyAndOrderFront:nil];
+    [alert.window setLevel:NSStatusWindowLevel];
+    NSModalResponse res = [alert runModal];
+    if (canActivate && res == NSAlertFirstButtonReturn) {
+        [self onFocusSecureInputApp];
+    }
+}
+
+-(void)showSecureInputToastWithInfo:(OpenKeySecureInputInfo *)info {
+    [self hideSecureInputToast];
+
+    CGFloat width = 360.0;
+    CGFloat height = 84.0;
+    NSScreen *screen = [NSScreen mainScreen] ?: [[NSScreen screens] firstObject];
+    if (screen == nil) return;
+
+    NSRect visible = screen.visibleFrame;
+    NSRect frame = NSMakeRect(NSMaxX(visible) - width - 16.0,
+                              NSMaxY(visible) - height - 16.0,
+                              width,
+                              height);
+
+    NSPanel *panel = [[NSPanel alloc] initWithContentRect:frame
+                                                styleMask:(NSWindowStyleMaskBorderless | NSWindowStyleMaskNonactivatingPanel)
+                                                  backing:NSBackingStoreBuffered
+                                                    defer:NO];
+    panel.level = NSStatusWindowLevel;
+    panel.opaque = NO;
+    panel.backgroundColor = [NSColor clearColor];
+    panel.hasShadow = YES;
+    panel.hidesOnDeactivate = NO;
+    panel.collectionBehavior = (NSWindowCollectionBehaviorCanJoinAllSpaces | NSWindowCollectionBehaviorFullScreenAuxiliary | NSWindowCollectionBehaviorStationary);
+
+    NSVisualEffectView *bg = [[NSVisualEffectView alloc] initWithFrame:NSMakeRect(0, 0, width, height)];
+    bg.material = NSVisualEffectMaterialHUDWindow;
+    bg.blendingMode = NSVisualEffectBlendingModeBehindWindow;
+    bg.state = NSVisualEffectStateActive;
+    bg.wantsLayer = YES;
+    bg.layer.cornerRadius = 12.0;
+    bg.layer.masksToBounds = YES;
+    bg.layer.borderWidth = 1.0;
+    bg.layer.borderColor = [[NSColor systemOrangeColor] colorWithAlphaComponent:0.75].CGColor;
+
+    NSTextField *titleLabel = [NSTextField labelWithString:@"⚠️ OpenKey bị chặn bởi Secure Input"];
+    titleLabel.frame = NSMakeRect(14, height - 30, width - 44, 20);
+    titleLabel.font = [NSFont boldSystemFontOfSize:13.0];
+    titleLabel.textColor = [NSColor systemOrangeColor];
+    [bg addSubview:titleLabel];
+
+    NSString *bodyText = nil;
+    if (info.isLoginWindow) {
+        bodyText = @"macOS báo loginwindow — kiểm tra cửa sổ Chrome/trình duyệt đang focus ô mật khẩu (hoặc bấm để xem hướng dẫn).";
+    } else {
+        NSMutableString *s = [NSMutableString stringWithFormat:@"%@ (PID %d)", info.appName, info.pid];
+        if (info.windowTitle.length > 0) {
+            [s appendFormat:@" — %@", [self truncatedString:info.windowTitle maxLength:42]];
+        }
+        [s appendString:@"\nBấm vào đây để mở cửa sổ và thoát ô mật khẩu."];
+        bodyText = s;
+    }
+
+    NSTextField *bodyLabel = [NSTextField wrappingLabelWithString:bodyText];
+    bodyLabel.frame = NSMakeRect(14, 10, width - 28, height - 42);
+    bodyLabel.font = [NSFont systemFontOfSize:11.5];
+    bodyLabel.textColor = [NSColor labelColor];
+    bodyLabel.maximumNumberOfLines = 3;
+    [bg addSubview:bodyLabel];
+
+    NSButton *closeBtn = [NSButton buttonWithTitle:@"✕" target:self action:@selector(hideSecureInputToast)];
+    closeBtn.bordered = NO;
+    closeBtn.frame = NSMakeRect(width - 28, height - 28, 20, 20);
+    closeBtn.font = [NSFont systemFontOfSize:12.0];
+    [bg addSubview:closeBtn];
+
+    NSClickGestureRecognizer *click = [[NSClickGestureRecognizer alloc] initWithTarget:self action:@selector(onToastClicked:)];
+    [bg addGestureRecognizer:click];
+
+    panel.contentView = bg;
+    [panel orderFrontRegardless];
+    _secureInputToastPanel = panel;
+
+    _secureInputToastHideTimer = [NSTimer scheduledTimerWithTimeInterval:6.0
+                                                                 repeats:NO
+                                                                   block:^(NSTimer * _Nonnull timer) {
+        [self hideSecureInputToast];
+    }];
+}
+
+-(void)onToastClicked:(id)sender {
+    if (_secureInputInfo != nil && _secureInputInfo.enabled && _secureInputInfo.pid > 0 && !_secureInputInfo.isLoginWindow) {
+        [self onFocusSecureInputApp];
+    } else {
+        [self onShowSecureInputDetails];
+    }
+}
+
+-(void)hideSecureInputToast {
+    if (_secureInputToastHideTimer != nil) {
+        [_secureInputToastHideTimer invalidate];
+        _secureInputToastHideTimer = nil;
+    }
+    if (_secureInputToastPanel != nil) {
+        [_secureInputToastPanel orderOut:nil];
+        _secureInputToastPanel = nil;
     }
 }
 
