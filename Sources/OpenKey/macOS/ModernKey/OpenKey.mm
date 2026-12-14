@@ -185,7 +185,9 @@ extern "C" {
         NSArray *windows = CFBridgingRelease(CGWindowListCopyWindowInfo(kCGWindowListOptionOnScreenOnly | kCGWindowListExcludeDesktopElements,
                                                                         kCGNullWindowID));
         for (NSDictionary *window in windows) {
-            if (![[window objectForKey:(__bridge NSString *)kCGWindowOwnerName] isEqualToString:@"Spotlight"])
+            // macOS 27 hosts the Spotlight panel in the "Siri" process (Siri AI.app), not "Spotlight"
+            NSString* owner = [window objectForKey:(__bridge NSString *)kCGWindowOwnerName];
+            if (![owner isEqualToString:@"Spotlight"] && ![owner isEqualToString:@"Siri"])
                 continue;
 
             // Skip windows that are not actually being drawn (alpha == 0 => stale/fading).
