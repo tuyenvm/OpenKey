@@ -11,6 +11,7 @@
 #import "Engine.h"
 #import "AppDelegate.h"
 #import "ViewController.h"
+#import "OpenKeyManager.h"
 
 #define FRONT_APP [[NSWorkspace sharedWorkspace] frontmostApplication].bundleIdentifier
 #define OTHER_CONTROL_KEY (_flag & kCGEventFlagMaskCommand) || (_flag & kCGEventFlagMaskControl) || \
@@ -151,6 +152,12 @@ extern "C" {
         if (IS_DOUBLE_CODE(vCodeTable)) { //VNI
             _syncKey.clear();
         }
+    }
+
+    void OpenKeyResetAfterTapLoss() {
+        RequestNewSession();
+        _lastFlag = 0;
+        _hasJustUsedHotKey = false;
     }
     
     void queryFrontMostApp() {
@@ -599,6 +606,15 @@ extern "C" {
      * MAIN Callback.
      */
     CGEventRef OpenKeyCallback(CGEventTapProxy proxy, CGEventType type, CGEventRef event, void *refcon) {
+        if (type == kCGEventTapDisabledByTimeout) {
+            if (![OpenKeyManager recoverEventTap]) {
+                NSLog(@"OpenKey: failed to recover event tap after timeout");
+            }
+            return event;
+        }
+        if (type == kCGEventTapDisabledByUserInput) {
+            return event;
+        }
         //dont handle my event
         if (CGEventGetIntegerValueField(event, kCGEventSourceStateID) == CGEventSourceGetSourceStateID(myEventSource)) {
             return event;

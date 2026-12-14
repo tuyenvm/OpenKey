@@ -17,6 +17,7 @@ typedef void (^CheckNewVersionCallback)(void);
 +(BOOL)isInited;
 +(BOOL)initEventTap;
 +(BOOL)stopEventTap;
++(BOOL)recoverEventTap;
 
 +(NSArray*)getTableCodes;
 
