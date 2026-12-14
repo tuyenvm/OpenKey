@@ -9,6 +9,7 @@
 #import "OpenKeyManager.h"
 
 extern void OpenKeyInit(void);
+extern void OpenKeyResetAfterTapLoss(void);
 
 extern CGEventRef OpenKeyCallback(CGEventTapProxy proxy,
                                   CGEventType type,
@@ -35,8 +36,12 @@ static CFRunLoopSourceRef runLoopSource;
 }
 
 +(BOOL)initEventTap {
-    if (_isInited)
-        return true;
+    if (_isInited) {
+        if (eventTap && CFMachPortIsValid(eventTap)) {
+            return CGEventTapIsEnabled(eventTap) || [self recoverEventTap];
+        }
+        [self stopEventTap];
+    }
     
     //init modernKey
     OpenKeyInit();
@@ -63,17 +68,38 @@ static CFRunLoopSourceRef runLoopSource;
         return NO;
     }
     
-    _isInited = YES;
-    
     // Create a run loop source.
     runLoopSource = CFMachPortCreateRunLoopSource(kCFAllocatorDefault, eventTap, 0);
+    if (!runLoopSource) {
+        CFMachPortInvalidate(eventTap);
+        CFRelease(eventTap);
+        eventTap = NULL;
+        return NO;
+    }
     
     // Add to the current run loop.
     CFRunLoopAddSource(CFRunLoopGetCurrent(), runLoopSource, kCFRunLoopCommonModes);
     
     // Enable the event tap.
     CGEventTapEnable(eventTap, true);
+    _isInited = YES;
+    if (!CGEventTapIsEnabled(eventTap)) {
+        [self stopEventTap];
+        return NO;
+    }
     
+    return YES;
+}
+
++(BOOL)recoverEventTap {
+    if (!_isInited || !eventTap || !CFMachPortIsValid(eventTap)) {
+        return NO;
+    }
+    CGEventTapEnable(eventTap, true);
+    if (!CGEventTapIsEnabled(eventTap)) {
+        return NO;
+    }
+    OpenKeyResetAfterTapLoss();
     return YES;
 }
 
